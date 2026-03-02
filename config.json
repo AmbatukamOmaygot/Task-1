@@ -1,0 +1,21 @@
+{
+    "N": 9,
+    "c": [900, 900, 900, 1930, 520, 840, 900, 900, 900],
+    "epsilon": [0.05, 0.05, 0.05, 0.02, 0.1, 0.01, 0.05, 0.05, 0.05],
+    "Q_R": [
+        {"type": "constant", "value": 0},
+        {"type": "sine", "amplitude": 1, "offset": 22, "omega": 0.125},
+        {"type": "constant", "value": 0},
+        {"type": "constant", "value": 0},
+        {"type": "constant", "value": 0},
+        {"type": "constant", "value": 0},
+        {"type": "constant", "value": 0},
+        {"type": "sine", "amplitude": 1, "offset": 22, "omega": 0.1666666667},
+        {"type": "constant", "value": 0}
+    ],
+    "lambda": {
+        "12": 240, "23": 240, "34": 118, "45": 9.7,
+        "56": 10.5, "67": 119, "78": 240, "89": 240
+    },
+    "temps": [300, 300, 300, 300, 300, 300, 300, 300, 300]
+}
