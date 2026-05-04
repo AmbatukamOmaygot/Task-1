@@ -6,7 +6,6 @@ from scipy.optimize import fsolve
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qtagg import FigureCanvas
 from matplotlib.figure import Figure
-import os
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -18,11 +17,10 @@ from PyQt6.QtCore import QThread, Signal, QTimer, Qt
 
 C0 = 5.67
 
-
 class OBJParser:
     def __init__(self, filename):
         self.filename = filename
-        self.knods = []
+        self.vertices = []
         self.elements = []
         self.element_names = []
 
@@ -32,7 +30,6 @@ class OBJParser:
 
         current_faces = []
         current_name = "Unnamed"
-
         for line in lines:
             line = line.strip()
             if not line or line.startswith('#'):
@@ -40,7 +37,7 @@ class OBJParser:
             parts = line.split()
             if parts[0] == 'v':
                 x, y, z = map(float, parts[1:4])
-                self.knods.append((x, y, z))
+                self.vertices.append((x, y, z))
             elif parts[0] in ('o', 'g'):
                 if current_faces:
                     self.elements.append(current_faces)
@@ -56,13 +53,16 @@ class OBJParser:
             self.elements.append(current_faces)
             self.element_names.append(current_name)
 
+        if not self.elements:
+            raise ValueError("В файле не найдено ни одного объекта (o/g).")
+
         self._compute_contacts()
         return {
             'N': len(self.elements),
             'S_ext': self.S_ext,
             'S_contact': self.S_contact,
             'element_names': self.element_names,
-            'knods': self.knods,
+            'vertices': self.vertices,
             'elements': self.elements
         }
 
@@ -70,7 +70,7 @@ class OBJParser:
         n = len(vert_indices)
         if n < 3:
             return 0.0
-        coords = [self.knods[i] for i in vert_indices]
+        coords = [self.vertices[i] for i in vert_indices]
         total = 0.0
         for i in range(1, n-1):
             total += self._triangle_area(coords[0], coords[i], coords[i+1])
@@ -84,10 +84,9 @@ class OBJParser:
     def _compute_contacts(self):
         tolerance = 6
         face_map = {}
-
         for ei, faces in enumerate(self.elements):
             for fi, (vert_indices, area) in enumerate(faces):
-                coords = [self.knods[vi] for vi in vert_indices]
+                coords = [self.vertices[vi] for vi in vert_indices]
                 rounded = frozenset(tuple(round(c, tolerance) for c in coord) for coord in coords)
                 face_map.setdefault(rounded, []).append((ei, fi, area))
 
@@ -114,7 +113,7 @@ class OBJParser:
             self.S_ext[ei] = total
 
 
-class Model:
+class ThermalModel:
     def __init__(self, model_data, config_data):
         self.N = model_data['N']
         self.S_ext = model_data['S_ext']
@@ -134,7 +133,7 @@ class Model:
         for q in config_data['Q_R']:
             self.Q_R_funcs.append(self._make_q_func(q))
 
-        self.init_temp_from_file = np.array(config_data.get('temps'))
+        self.init_temp_from_file = np.array(config_data.get('temps', [300.0]*self.N))
 
     def _make_q_func(self, q_desc):
         typ = q_desc['type']
@@ -171,45 +170,61 @@ class Model:
         sol = fsolve(lambda T: self.rhs(T, 0), guess)
         return sol
 
-
 class FiniteSimulationThread(QThread):
     update_plot = Signal(np.ndarray, np.ndarray)
     finished_signal = Signal()
+    error_signal = Signal(str)
 
-    def __init__(self, model, t_mas, initial_temp):
+    def __init__(self, model, t_eval, initial_temp):
         super().__init__()
         self.model = model
-        self.t_mas = t_mas
+        self.t_eval = t_eval
         self.initial_temp = initial_temp
         self.solution = None
 
     def run(self):
-        sol = odeint(self.model.rhs, self.initial_temp, self.t_mas)
-        self.solution = sol.T
-        self.update_plot.emit(self.t_mas, self.solution)
-        self.finished_signal.emit()
-
+        try:
+            sol = odeint(self.model.rhs, self.initial_temp, self.t_eval)
+            self.solution = sol.T
+            self.update_plot.emit(self.t_eval, self.solution)
+            self.finished_signal.emit()
+        except Exception as e:
+            self.error_signal.emit(str(e))
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Расчет")
+        self.setWindowTitle("Тепловой расчёт")
         self.setMinimumSize(1000, 700)
 
         self.model_data = None
         self.config_data = None
-        self.model = None
-        self.thread = None
-        self.inf_timer = None
-        self.time_inf = 0.0
-        self.T_inf = None
-        self.t_hist = []
-        self.T_hist = []
+        self.thermal_model = None
+        self.simulation_thread = None
+        self.window_thread = None
 
+
+        self.dt = 1.0                   # шаг по временb
+        self.base_pts = 10              # количество точек при speed = 1
+        self.window_pts = self.base_pts  # текущее количество точек в окне
+        self.step_pts = self.window_pts // 2 
+        self.window_t = []                
+        self.window_T = []                
+        self.current_t_start = 0.0
+
+        self._create_menu()
         self._create_central_widget()
         self.statusBar = QStatusBar()
         self.setStatusBar(self.statusBar)
         self.statusBar.showMessage("Готов")
+
+    def _create_menu(self):
+        menubar = self.menuBar()
+        file_menu = menubar.addMenu("Загрузка файла")
+        load_obj_action = file_menu.addAction("Загрузить модель")
+        load_obj_action.triggered.connect(self.load_obj)
+        load_config_action = file_menu.addAction("Загрузить конфигурацию")
+        load_config_action.triggered.connect(self.load_config)
 
     def _create_central_widget(self):
         central = QWidget()
@@ -217,26 +232,14 @@ class MainWindow(QMainWindow):
         main_layout = QVBoxLayout(central)
 
         info_layout = QHBoxLayout()
-
-        self.load_obj_button = QPushButton("Загрузить модель")
-        self.load_obj_button.clicked.connect(self.load_obj)
-        info_layout.addWidget(self.load_obj_button)
-
-        self.load_config_button = QPushButton("Загрузить конфигурацию")
-        self.load_config_button.clicked.connect(self.load_config)
-        info_layout.addWidget(self.load_config_button)
-
-        self.obj_label = QLabel("Модель: не загружена")
-        self.config_label = QLabel("Конфигурация: не загружена")
+        self.obj_label = QLabel("Модель не загружена")
+        self.config_label = QLabel("Конфигурация не загружена")
         info_layout.addWidget(self.obj_label)
         info_layout.addWidget(self.config_label)
-
         info_layout.addStretch()
-
         self.exit_button = QPushButton("Выход")
         self.exit_button.clicked.connect(self.close)
         info_layout.addWidget(self.exit_button)
-
         main_layout.addLayout(info_layout)
 
         param_group = QGroupBox("Параметры расчёта")
@@ -263,16 +266,24 @@ class MainWindow(QMainWindow):
         self.ic_combo.addItems(["Из конфигурации", "Стационарное решение"])
         form.addRow("Начальные условия:", self.ic_combo)
 
-        self.run_button = QPushButton("Запуск расчетов")
+        self.run_button = QPushButton("Выполнить расчёт")
         self.run_button.clicked.connect(self.run_simulation)
         form.addRow(self.run_button)
 
         main_layout.addWidget(param_group)
 
+        # График Matplotlib
         self.figure = Figure(figsize=(8, 5))
         self.canvas = FigureCanvas(self.figure)
         main_layout.addWidget(self.canvas, 1)
 
+        # Кнопка сохранения CSV
+        self.save_button = QPushButton("Сохранить результаты в CSV")
+        self.save_button.clicked.connect(self.save_csv)
+        self.save_button.setEnabled(False)
+        main_layout.addWidget(self.save_button)
+
+        # Прогресс-бар
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         main_layout.addWidget(self.progress)
@@ -298,8 +309,8 @@ class MainWindow(QMainWindow):
             try:
                 with open(fname, 'r', encoding='utf-8') as f:
                     self.config_data = json.load(f)
-                self.config_label.setText(f"Конфигурация: {fname.split('/')[-1]}")
-                self.statusBar.showMessage(f"Загружена конфигурация: {fname}")
+                self.config_label.setText(f"Конфиг: {fname.split('/')[-1]}")
+                self.statusBar.showMessage(f"Загружен конфиг: {fname}")
             except Exception as e:
                 QMessageBox.critical(self, "Ошибка", f"Не удалось загрузить JSON:\n{str(e)}")
 
@@ -311,12 +322,17 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка", "Число элементов не совпадает.")
             return
 
-        self.model = Model(self.model_data, self.config_data)
+        self.thermal_model = ThermalModel(self.model_data, self.config_data)
 
+        # Начальные условия
         if self.ic_combo.currentIndex() == 0:
-            T0 = self.model.init_temp_from_file
+            T0 = self.thermal_model.init_temp_from_file
         else:
-            T0 = self.model.stationary_solution()
+            try:
+                T0 = self.thermal_model.stationary_solution()
+            except Exception as e:
+                QMessageBox.critical(self, "Ошибка", f"Стационарное решение не получено:\n{str(e)}")
+                return
 
         if self.infinite_check.isChecked():
             self.start_infinite_mode(T0)
@@ -325,88 +341,81 @@ class MainWindow(QMainWindow):
 
     def start_finite_mode(self, T0):
         t_max = self.time_spin.value()
-        if t_max <= 0:
-            QMessageBox.warning(self, "Предупреждение", "Время должно быть положительным.")
-            return
 
-        t_mas = np.linspace(0, t_max, 500)
+        t_eval = np.linspace(0, t_max, 500)
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         self.run_button.setEnabled(False)
 
-        self.thread = FiniteSimulationThread(self.model, t_mas, T0)
-        self.thread.update_plot.connect(self.update_plot)
-        self.thread.finished_signal.connect(self.on_finite_finished)
-        self.thread.start()
+        self.simulation_thread = FiniteSimulationThread(self.thermal_model, t_eval, T0)
+        self.simulation_thread.update_plot.connect(self.update_plot)
+        self.simulation_thread.finished_signal.connect(self.on_finite_finished)
+        self.simulation_thread.error_signal.connect(self.on_simulation_error)
+        self.simulation_thread.start()
 
     def on_finite_finished(self):
         self.progress.setVisible(False)
         self.run_button.setEnabled(True)
+        self.save_button.setEnabled(True)
         self.statusBar.showMessage("Расчёт завершён")
-        self.save_csv()
 
     def start_infinite_mode(self, T0):
-        self.time_inf = 0.0
-        self.T_inf = T0.copy()
-        self.t_hist = [0.0]
-        self.T_hist = [T0.copy()]
-
-        self.figure.clear()
-        self.ax = self.figure.add_subplot(111)
-        self.ax.set_xlabel("Время (с)")
-        self.ax.set_ylabel("Температура (K)")
-        self.ax.set_title("Температуры элементов (бесконечный режим)")
-        self.lines = []
-        for i in range(self.model.N):
-            line, = self.ax.plot([], [], label=f"Элемент {i+1}")
-            self.lines.append(line)
-        self.ax.legend()
-        self.canvas.draw()
-
-        self.inf_timer = QTimer()
-        self.inf_timer.timeout.connect(self.infinite_step)
-        self.inf_timer.start(100)
-        self.run_button.setEnabled(False)
-        self.statusBar.showMessage("Бесконечный режим запущен")
-
-    def infinite_step(self):
-        if self.model is None:
-            return
-
         speed = self.speed_spin.value()
-        dt_real = 0.1
-        dt_model = dt_real * speed
+        self.window_pts = max(2, int(self.base_pts * speed))
+        self.step_pts = self.window_pts // 2
 
-        t_span = np.linspace(self.time_inf, self.time_inf + dt_model, 10)
-        sol_segment = odeint(self.model.rhs, self.T_inf, t_span)
+        self.current_t_start = 0.0
+        current_t_end = self.current_t_start + (self.window_pts - 1) * self.dt
+        t_eval = np.arange(self.current_t_start, current_t_end + self.dt/2, self.dt)
 
-        if sol_segment.ndim == 1:
-            sol_segment = sol_segment.reshape(-1, 1)
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 0)
+        self.run_button.setEnabled(False)
 
-        new_t = t_span[1:]
-        new_T = sol_segment[1:].T
+        self.window_thread = FiniteSimulationThread(self.thermal_model, t_eval, T0)
+        self.window_thread.update_plot.connect(self.on_window_plot)
+        self.window_thread.finished_signal.connect(self.on_window_finished)
+        self.window_thread.error_signal.connect(self.on_simulation_error)
+        self.window_thread.start()
 
-        for i in range(len(new_t)):
-            self.t_hist.append(new_t[i])
-            self.T_hist.append(new_T[:, i])
+    def on_window_plot(self, t, T):
+        self.window_t = t
+        self.window_T = T
+        self.update_window_plot()
 
-        self.time_inf = new_t[-1]
-        self.T_inf = new_T[:, -1]
-
-        for i, line in enumerate(self.lines):
-            line.set_data(self.t_hist, [t[i] for t in self.T_hist])
-
-        self.ax.relim()
-        self.ax.autoscale_view()
+    def update_window_plot(self):
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        for i in range(self.thermal_model.N):
+            ax.plot(self.window_t, self.window_T[i], label=f"Элемент {i+1}")
+        ax.set_xlabel("Время (с)")
+        ax.set_ylabel("Температура (K)")
+        ax.legend()
         self.canvas.draw()
 
-    def stop_infinite_mode(self, message=None):
-        if self.inf_timer:
-            self.inf_timer.stop()
-            self.inf_timer = None
+    def on_window_finished(self):
+        speed = self.speed_spin.value()
+        self.window_pts = max(2, int(self.base_pts * speed))
+        self.step_pts = self.window_pts // 2
+
+        t_next = self.current_t_start + self.step_pts * self.dt
+        idx = np.argmin(np.abs(np.array(self.window_t) - t_next))
+        T_next = self.window_T[:, idx]
+
+        self.current_t_start = t_next
+        current_t_end = self.current_t_start + (self.window_pts - 1) * self.dt
+        t_eval = np.arange(self.current_t_start, current_t_end + self.dt/2, self.dt)
+
+        self.window_thread = FiniteSimulationThread(self.thermal_model, t_eval, T_next)
+        self.window_thread.update_plot.connect(self.on_window_plot)
+        self.window_thread.finished_signal.connect(self.on_window_finished)
+        self.window_thread.error_signal.connect(self.on_simulation_error)
+        self.window_thread.start()
+
+    def on_simulation_error(self, msg):
+        self.progress.setVisible(False)
         self.run_button.setEnabled(True)
-        if message:
-            QMessageBox.critical(self, "Ошибка бесконечного режима", message)
+        QMessageBox.critical(self, "Ошибка расчёта", msg)
 
     def update_plot(self, t, T):
         self.figure.clear()
@@ -419,30 +428,25 @@ class MainWindow(QMainWindow):
         self.canvas.draw()
 
     def save_csv(self):
-        if self.thread is None or self.thread.solution is None:
+        if self.simulation_thread is None or self.simulation_thread.solution is None:
             return
-
-        target_dir = r"C:\Users\mikha\Питончик"
-        os.makedirs(target_dir, exist_ok=True)
-
-        filename = os.path.join(target_dir, "results.csv")
-
-        t = self.thread.t_mas
-        T = self.thread.solution
-        header = "t," + ",".join([f"T{i+1}" for i in range(self.model.N)])
-        data = np.column_stack((t, T.T))
-        np.savetxt(filename, data, delimiter=",", header=header, comments='')
-
-        self.statusBar.showMessage(f"Результаты сохранены в {filename}")
+        fname, _ = QFileDialog.getSaveFileName(self, "Сохранить CSV", "", "CSV files (*.csv)")
+        if fname:
+            t = self.simulation_thread.t_eval
+            T = self.simulation_thread.solution
+            header = "t," + ",".join([f"T{i+1}" for i in range(self.thermal_model.N)])
+            data = np.column_stack((t, T.T))
+            np.savetxt(fname, data, delimiter=",", header=header, comments='')
+            QMessageBox.information(self, "Сохранение", "Файл успешно сохранён")
 
     def closeEvent(self, event):
-        if self.thread and self.thread.isRunning():
-            self.thread.terminate()
-            self.thread.wait()
-        if self.inf_timer:
-            self.inf_timer.stop()
+        if self.window_thread and self.window_thread.isRunning():
+            self.window_thread.terminate()
+            self.window_thread.wait()
+        if self.simulation_thread and self.simulation_thread.isRunning():
+            self.simulation_thread.terminate()
+            self.simulation_thread.wait()
         event.accept()
-
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
